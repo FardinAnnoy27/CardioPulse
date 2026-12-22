@@ -80,3 +80,18 @@ python tests/test_cardiopulse.py
 ## License
 
 MIT
+
+## Citation
+
+If you use **CardioPulse** in your thesis, paper, or project, please cite:
+
+```bibtex
+@software{cardiopulse_2026,
+  author  = {FardinAnnoy27},
+  title   = {CardioPulse: Pure-NumPy Tabular ML Ensemble with Native NaN Routing and Exact Additive Explanations},
+  year    = {2026},
+  version = {1.0.0},
+  url     = {https://github.com/FardinAnnoy27/CardioPulse},
+  note    = {PyPI package: https://pypi.org/project/cardiopulse/1.0.0/}
+}
+```
