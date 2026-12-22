@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: "If you use CardioPulse in your research, thesis, or software, please cite it using the metadata below."
+title: "CardioPulse"
+type: software
+authors:
+  - name: "FardinAnnoy27"
+version: "1.0.0"
+date-released: "2026-12-22"
+license: AGPL-3.0-only
+repository-code: "https://github.com/FardinAnnoy27/CardioPulse"
+url: "https://pypi.org/project/cardiopulse/"
+keywords:
+  - tabular-machine-learning
+  - heart-disease
+  - explainable-ai
+  - numpy
+  - missing-data
