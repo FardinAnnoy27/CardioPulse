@@ -68,7 +68,7 @@ print(info["risk_percent"], info["top_factors"][:5])
 ## Honest Limitations & Data Audit
 
 - **Pure NumPy vs C++ Speed:** CardioPulse is a transparent, readable Python/NumPy library — C++/CUDA libraries like `XGBoost` and `HistGradientBoosting` remain significantly faster on wall-clock training time.
-- **UCI Missingness Shortcut Audit:** On the combined 920-patient UCI dataset, the four hospital cohorts have very different disease rates (`36.1%`–`93.5%`) and missing-test rates (`ca` 66.4%, `thal` 52.8%). A model using **only `NaN` flags (zero medical values)** achieves ~`0.749` ROC-AUC on random CV, explaining why Leave-One-Hospital-Out AUC (~`0.80`) is lower than random 5-fold CV (~`0.90`).
+- **UCI Missingness Shortcut Audit**: On the combined 920-patient UCI dataset, the four hospital cohorts have very different disease rates (`36.1%`–`93.5%`) and missing-test rates (`ca` 66.4%, `thal` 52.8%). A model using **only `NaN` flags (zero medical values)** achieves `~0.749` ROC-AUC on random CV, explaining why Leave-One-Hospital-Out AUC (`~0.80`) is lower than random 5-fold CV (`~0.90`).
 - **Not a Medical Device:** Any included heart disease demo model is strictly for **research, education, and benchmarking** — never for clinical diagnosis or patient decisions.
 
 ## Run Tests
