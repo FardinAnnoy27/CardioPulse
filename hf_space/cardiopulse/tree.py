@@ -71,14 +71,18 @@ def bin_matrix(X, bin_edges, nan_bin):
         if len(edges) == 0:
             continue
         col = X[:, f]
-        valid_m = ~np.isnan(col)
-        if valid_m.any():
-            out[valid_m, f] = np.searchsorted(edges, col[valid_m], side="left").astype(np.uint8)
+        nan_m = np.isnan(col)
+        if not nan_m.any():
+            out[:, f] = np.searchsorted(edges, col, side="left").astype(np.uint8)
+        else:
+            valid_m = ~nan_m
+            if valid_m.any():
+                out[valid_m, f] = np.searchsorted(edges, col[valid_m], side="left").astype(np.uint8)
     return out
 
 
 class HistTree:
-    """Fast vectorized histogram tree with histogram subtraction, native NaN routing, and exact attribution."""
+    """Vectorized 2D-histogram tree with flat array storage, subtraction (boost & bag), native NaN routing, and exact attribution."""
 
     def __init__(
         self,
@@ -106,7 +110,35 @@ class HistTree:
         self.mode = mode
         self.random_state = random_state
         self.nan_bin = min(self.max_bins, 254)
-        self.tree = None
+
+        self.feature_ = None
+        self.bin_ = None
+        self.threshold_ = None
+        self.default_left_ = None
+        self.left_ = None
+        self.right_ = None
+        self.value_ = None
+        self.n_nodes_ = 0
+
+    def _node_to_dict(self, nid):
+        f = int(self.feature_[nid])
+        if f < 0:
+            return {"leaf": float(self.value_[nid])}
+        return {
+            "feature": f,
+            "threshold": float(self.threshold_[nid]),
+            "bin": int(self.bin_[nid]),
+            "default_left": bool(self.default_left_[nid]),
+            "value": float(self.value_[nid]),
+            "left": self._node_to_dict(int(self.left_[nid])),
+            "right": self._node_to_dict(int(self.right_[nid])),
+        }
+
+    @property
+    def tree(self):
+        if self.feature_ is None or self.n_nodes_ == 0:
+            return None
+        return self._node_to_dict(0)
 
     def _soft_scalar(self, g):
         a = self.reg_alpha
@@ -118,215 +150,397 @@ class HistTree:
             return g + a
         return 0.0
 
-    def _soft_vec(self, g):
-        a = self.reg_alpha
-        if a <= 0.0:
-            return g
-        return np.sign(g) * np.maximum(np.abs(g) - a, 0.0)
+    def _compute_hists_2d(self, X_cols, feats, idx, c_vec, a_vec, b_vec, width):
+        k = len(feats)
+        a_node = a_vec[idx]
+        b_node = b_vec[idx]
+        bincount = np.bincount
+        a_H = np.empty((k, width), dtype=np.float64)
+        b_H = np.empty((k, width), dtype=np.float64)
 
-    def _compute_boost_hists(self, X_bins, bin_edges, feat_idxs, idx, grad, hess):
-        minlength = self.nan_bin + 1
-        g_node = grad[idx]
-        h_node = hess[idx]
-        hists = {}
-        for f in feat_idxs:
-            if len(bin_edges[f]) == 0:
-                continue
-            bcol = X_bins[idx, f]
-            hists[int(f)] = (
-                np.bincount(bcol, minlength=minlength),
-                np.bincount(bcol, weights=g_node, minlength=minlength),
-                np.bincount(bcol, weights=h_node, minlength=minlength),
-            )
-        return hists
-
-    def _subtract_boost_hists(self, parent_hists, small_hists):
-        out = {}
-        for f, (sc, sg, sh) in small_hists.items():
-            pc, pg, ph = parent_hists[f]
-            out[f] = (pc - sc, pg - sg, np.maximum(ph - sh, 0.0))
-        return out
-
-    def _build(self, X_bins, bin_edges, idx, y, grad, hess, w, wy, depth, rng, feat_subset=None, node_hists=None):
-        n_node = len(idx)
-        n_features = X_bins.shape[1]
-        nan_bin = self.nan_bin
-        min_leaf = self.min_samples_leaf
-        is_boost = self.mode == "boost"
-
-        if is_boost:
-            g_node = grad[idx]
-            h_node = hess[idx]
-            G_sum = float(np.sum(g_node))
-            H_sum = float(np.sum(h_node))
-            g_soft = self._soft_scalar(G_sum)
-            node_val = -g_soft / (H_sum + self.reg_lambda)
-            if node_val == 0.0:
-                node_val = 0.0
-            if depth >= self.max_depth or n_node < min_leaf * 2 or H_sum < self.min_child_weight:
-                return {"leaf": node_val}
-            parent_score = (g_soft * g_soft) / (H_sum + self.reg_lambda)
-            best_score = 0.0
-            if feat_subset is None:
-                if self.max_features is not None and self.max_features < n_features:
-                    feat_idxs = rng.choice(n_features, self.max_features, replace=False)
-                else:
-                    feat_idxs = np.arange(n_features, dtype=np.int32)
-            else:
-                feat_idxs = feat_subset
-            if node_hists is None:
-                node_hists = self._compute_boost_hists(X_bins, bin_edges, feat_idxs, idx, grad, hess)
-            hist_iter = node_hists.items()
+        if c_vec is None:
+            cnt_H = np.empty((k, width), dtype=np.int64)
+            for i in range(k):
+                bcol = X_cols[int(feats[i])][idx]
+                cnt_H[i] = bincount(bcol, minlength=width)
+                a_H[i] = bincount(bcol, weights=a_node, minlength=width)
+                b_H[i] = bincount(bcol, weights=b_node, minlength=width)
         else:
-            w_node = w[idx]
-            wy_node = wy[idx]
-            w_sum = float(np.sum(w_node))
-            wy_sum = float(np.sum(wy_node))
-            node_val = float(wy_sum / w_sum) if w_sum > 0.0 else 0.0
-            if depth >= self.max_depth or n_node < min_leaf * 2 or node_val <= 1e-12 or node_val >= 1.0 - 1e-12:
-                return {"leaf": node_val}
-            best_score = 2.0 * node_val * (1.0 - node_val)
-            if self.max_features is not None and self.max_features < n_features:
-                feat_idxs = rng.choice(n_features, self.max_features, replace=False)
-            else:
-                feat_idxs = np.arange(n_features, dtype=np.int32)
-            minlength = nan_bin + 1
-            hist_iter = (
-                (
-                    int(f),
-                    (
-                        bcol_cnt,
-                        np.bincount(bcol, weights=w_node, minlength=minlength),
-                        np.bincount(bcol, weights=wy_node, minlength=minlength),
-                    ),
-                )
-                for f in feat_idxs
-                if len(bin_edges[f]) > 0
-                for bcol in (X_bins[idx, f],)
-                for bcol_cnt in (np.bincount(bcol, minlength=minlength),)
-            )
+            c_node = c_vec[idx]
+            cnt_H = np.empty((k, width), dtype=np.float64)
+            for i in range(k):
+                bcol = X_cols[int(feats[i])][idx]
+                cnt_H[i] = bincount(bcol, weights=c_node, minlength=width)
+                a_H[i] = bincount(bcol, weights=a_node, minlength=width)
+                b_H[i] = bincount(bcol, weights=b_node, minlength=width)
+        return cnt_H, a_H, b_H
 
-        best_split = None
+    def _subtract_hists_2d(self, parent_h, small_h, is_boost):
+        pc, pa, pb = parent_h
+        sc, sa, sb = small_h
+        if is_boost:
+            return pc - sc, pa - sa, np.maximum(pb - sb, 0.0)
+        return np.maximum(pc - sc, 0.0), np.maximum(pa - sa, 0.0), np.maximum(pb - sb, 0.0)
+
+    def _score_direction(
+        self, cL, cR, aL, aR, bL, bR, vm_base, best_pair,
+        is_boost, lam, alpha, min_leaf, min_cw,
+    ):
+        if is_boost:
+            vm = vm_base & (cL >= min_leaf) & (cR >= min_leaf) & (bL >= min_cw) & (bR >= min_cw)
+            if not vm.any():
+                return None
+            if alpha > 0.0:
+                aLs = np.maximum(np.abs(aL) - alpha, 0.0)
+                aRs = np.maximum(np.abs(aR) - alpha, 0.0)
+            else:
+                aLs = aL
+                aRs = aR
+            dL = bL + lam
+            dR = bR + lam
+            vm = vm & (dL > 0.0) & (dR > 0.0)
+            if not vm.any():
+                return None
+            dLs = np.where(vm, dL, 1.0)
+            dRs = np.where(vm, dR, 1.0)
+            scores = np.where(vm, (aLs * aLs) / dLs + (aRs * aRs) / dRs, -np.inf)
+        else:
+            vm = vm_base & (cL >= min_leaf) & (cR >= min_leaf) & (aL > 0.0) & (aR > 0.0)
+            if not vm.any():
+                return None
+            dLs = np.where(vm, aL, 1.0)
+            dRs = np.where(vm, aR, 1.0)
+            scores = np.where(vm, (bL * bL) / dLs + (bR * bR) / dRs, -np.inf)
+
+        flat_i = int(np.argmax(scores))
+        n_cols = vm.shape[1]
+        k_i = flat_i // n_cols
+        b_idx = flat_i % n_cols
+        val = float(scores[k_i, b_idx])
+        if val > best_pair:
+            return (
+                val, k_i, b_idx,
+                float(cL[k_i, b_idx]), float(cR[k_i, b_idx]),
+                float(aL[k_i, b_idx]), float(aR[k_i, b_idx]),
+                float(bL[k_i, b_idx]), float(bR[k_i, b_idx]),
+            )
+        return None
+
+    def _find_best_split_vec(
+        self, cnt_H, a_H, b_H, sub_feats, valid_mask, bin_edges,
+        c_total, a_sum, b_sum, max_edges, nan_bin,
+        is_boost, best_pair,
+    ):
         lam = self.reg_lambda
-        gam = self.gamma
+        alpha = self.reg_alpha
+        min_leaf = self.min_samples_leaf
         min_cw = self.min_child_weight
 
-        for f, (cnt_h, a_h, b_h) in hist_iter:
-            edges = bin_edges[f]
-            n_valid_bins = len(edges) + 1
-            cnt_v = cnt_h[:n_valid_bins]
-            cnt_nan = int(cnt_h[nan_bin])
-            if (n_node - cnt_nan) < 2:
-                continue
+        c_nan = cnt_H[:, nan_bin]
+        a_nan = a_H[:, nan_bin]
+        b_nan = b_H[:, nan_bin]
 
-            cL_v = np.cumsum(cnt_v[:-1])
-            cR_v = np.cumsum(cnt_v[:0:-1])[::-1]
-            a_v = a_h[:n_valid_bins]
-            b_v = b_h[:n_valid_bins]
-            a_nan = float(a_h[nan_bin])
-            b_nan = float(b_h[nan_bin])
-            aL_v = np.cumsum(a_v[:-1])
-            aR_v = np.cumsum(a_v[:0:-1])[::-1]
-            bL_v = np.cumsum(b_v[:-1])
-            bR_v = np.cumsum(b_v[:0:-1])[::-1]
-            directions = (True, False) if cnt_nan > 0 else (True,)
+        c_tot_v = c_total - c_nan
+        a_tot_v = a_sum - a_nan
+        b_tot_v = np.maximum(b_sum - b_nan, 0.0)
+        vm_base = valid_mask & (c_tot_v >= 2.0)[:, None]
+        if not vm_base.any():
+            return None
 
-            for go_left in directions:
-                if cnt_nan > 0:
-                    if go_left:
-                        cL, cR = cL_v + cnt_nan, cR_v
-                        aL, aR = aL_v + a_nan, aR_v
-                        bL, bR = bL_v + b_nan, bR_v
-                    else:
-                        cL, cR = cL_v, cR_v + cnt_nan
-                        aL, aR = aL_v, aR_v + a_nan
-                        bL, bR = bL_v, bR_v + b_nan
-                else:
-                    cL, cR, aL, aR, bL, bR = cL_v, cR_v, aL_v, aR_v, bL_v, bR_v
+        cL_v = cnt_H[:, :max_edges].cumsum(axis=1)
+        cR_v = c_tot_v[:, None] - cL_v
+        aL_v = a_H[:, :max_edges].cumsum(axis=1)
+        aR_v = a_tot_v[:, None] - aL_v
+        bL_v = b_H[:, :max_edges].cumsum(axis=1)
+        bR_v = np.maximum(b_tot_v[:, None] - bL_v, 0.0)
 
-                if is_boost:
-                    valid_m = (cL >= min_leaf) & (cR >= min_leaf) & (bL >= min_cw) & (bR >= min_cw)
-                    if not valid_m.any():
-                        continue
-                    sL = (self._soft_vec(aL[valid_m]) ** 2) / (bL[valid_m] + lam)
-                    sR = (self._soft_vec(aR[valid_m]) ** 2) / (bR[valid_m] + lam)
-                    gains = 0.5 * (sL + sR - parent_score) - gam
-                    j_rel = int(np.argmax(gains))
-                    g_val = float(gains[j_rel])
-                    if g_val > best_score:
-                        best_score = g_val
-                        b_idx = int(np.flatnonzero(valid_m)[j_rel])
-                        dl = bool(go_left) if cnt_nan > 0 else bool(cL[b_idx] >= cR[b_idx])
-                        best_split = (f, float(edges[b_idx]), b_idx, dl)
-                else:
-                    valid_m = (cL >= min_leaf) & (cR >= min_leaf) & (aL > 0.0) & (aR > 0.0)
-                    if not valid_m.any():
-                        continue
-                    wLm, wRm = aL[valid_m], aR[valid_m]
-                    pL = bL[valid_m] / wLm
-                    pR = bR[valid_m] / wRm
-                    gini_s = (wLm * 2.0 * pL * (1.0 - pL) + wRm * 2.0 * pR * (1.0 - pR)) / (wLm + wRm)
-                    j_rel = int(np.argmin(gini_s))
-                    gs_val = float(gini_s[j_rel])
-                    if gs_val < best_score - 1e-12:
-                        best_score = gs_val
-                        b_idx = int(np.flatnonzero(valid_m)[j_rel])
-                        dl = bool(go_left) if cnt_nan > 0 else bool(cL[b_idx] >= cR[b_idx])
-                        best_split = (f, float(edges[b_idx]), b_idx, dl)
+        best = None
+        nan_rows = c_nan > 0
+        if not nan_rows.any():
+            cand = self._score_direction(
+                cL_v, cR_v, aL_v, aR_v, bL_v, bR_v, vm_base, best_pair,
+                is_boost, lam, alpha, min_leaf, min_cw,
+            )
+            if cand is not None:
+                _, k_i, b_idx, cl, cr, al, ar, bl, br = cand
+                f = int(sub_feats[k_i])
+                dl = bool(cL_v[k_i, b_idx] >= cR_v[k_i, b_idx])
+                best = (f, float(bin_edges[f][b_idx]), b_idx, dl, cl, cr, al, ar, bl, br)
+            return best
+
+        # Direction 1: NaNs go left
+        cL_1 = cL_v + c_nan[:, None]
+        aL_1 = aL_v + a_nan[:, None]
+        bL_1 = bL_v + b_nan[:, None]
+        cand1 = self._score_direction(
+            cL_1, cR_v, aL_1, aR_v, bL_1, bR_v, vm_base, best_pair,
+            is_boost, lam, alpha, min_leaf, min_cw,
+        )
+        if cand1 is not None:
+            best_pair, k_i, b_idx, cl, cr, al, ar, bl, br = cand1
+            f = int(sub_feats[k_i])
+            dl = True if nan_rows[k_i] else bool(cL_v[k_i, b_idx] >= cR_v[k_i, b_idx])
+            best = (f, float(bin_edges[f][b_idx]), b_idx, dl, cl, cr, al, ar, bl, br)
+
+        # Direction 2: NaNs go right (features with NaNs only)
+        cRn = cR_v[nan_rows] + c_nan[nan_rows, None]
+        aRn = aR_v[nan_rows] + a_nan[nan_rows, None]
+        bRn = bR_v[nan_rows] + b_nan[nan_rows, None]
+        cand2 = self._score_direction(
+            cL_v[nan_rows], cRn, aL_v[nan_rows], aRn, bL_v[nan_rows], bRn,
+            vm_base[nan_rows], best_pair,
+            is_boost, lam, alpha, min_leaf, min_cw,
+        )
+        if cand2 is not None:
+            _, k_rel, b_idx, cl, cr, al, ar, bl, br = cand2
+            k_full = int(np.flatnonzero(nan_rows)[k_rel])
+            f = int(sub_feats[k_full])
+            best = (f, float(bin_edges[f][b_idx]), b_idx, False, cl, cr, al, ar, bl, br)
+
+        return best
+
+    def _build_node(
+        self, X_cols, bin_edges, idx, depth, rng,
+        is_boost, c_vec, a_vec, b_vec,
+        c_total, a_sum, b_sum,
+        hist_feats, feat_to_pos, full_valid_mask, max_edges, width, use_sub,
+        n_features, feat_subset, node_hists,
+        out_feat, out_bin, out_thr, out_dleft, out_left, out_right, out_val,
+    ):
+        nan_b_u8 = np.uint8(self.nan_bin)
+        min_leaf = self.min_samples_leaf
+
+        if is_boost:
+            denom = b_sum + self.reg_lambda
+            g_soft = self._soft_scalar(a_sum)
+            node_val = (-g_soft / denom) if denom > 0.0 else 0.0
+            if node_val == 0.0:
+                node_val = 0.0
+        else:
+            node_val = float(b_sum / a_sum) if a_sum > 0.0 else 0.0
+
+        nid = len(out_feat)
+        out_feat.append(-1)
+        out_bin.append(0)
+        out_thr.append(0.0)
+        out_dleft.append(False)
+        out_left.append(-1)
+        out_right.append(-1)
+        out_val.append(node_val)
+
+        if is_boost:
+            denom = b_sum + self.reg_lambda
+            if depth >= self.max_depth or c_total < min_leaf * 2 or b_sum < self.min_child_weight or denom <= 0.0:
+                return nid
+            best_pair = (g_soft * g_soft) / denom + 2.0 * self.gamma
+        else:
+            if (
+                depth >= self.max_depth
+                or c_total < min_leaf * 2
+                or a_sum <= 0.0
+                or node_val <= 1e-12
+                or node_val >= 1.0 - 1e-12
+            ):
+                return nid
+            best_pair = (b_sum * b_sum) / a_sum + 0.5 * a_sum * 1e-12
+
+        if feat_subset is not None:
+            sub_feats = feat_subset
+        elif self.max_features is not None and self.max_features < n_features:
+            sub_feats = rng.choice(n_features, self.max_features, replace=False).astype(np.int32)
+        else:
+            sub_feats = hist_feats
+
+        if use_sub:
+            if node_hists is None:
+                node_hists = self._compute_hists_2d(X_cols, hist_feats, idx, c_vec, a_vec, b_vec, width)
+            if feat_subset is not None and is_boost:
+                best_split = self._find_best_split_vec(
+                    node_hists[0], node_hists[1], node_hists[2],
+                    hist_feats, full_valid_mask, bin_edges,
+                    c_total, a_sum, b_sum, max_edges, self.nan_bin,
+                    is_boost, best_pair,
+                )
+            else:
+                pos = feat_to_pos[sub_feats]
+                sel = pos[pos >= 0]
+                if len(sel) == 0:
+                    return nid
+                best_split = self._find_best_split_vec(
+                    node_hists[0][sel], node_hists[1][sel], node_hists[2][sel],
+                    hist_feats[sel], full_valid_mask[sel], bin_edges,
+                    c_total, a_sum, b_sum, max_edges, self.nan_bin,
+                    is_boost, best_pair,
+                )
+        else:
+            pos = feat_to_pos[sub_feats]
+            sel = pos[pos >= 0]
+            if len(sel) == 0:
+                return nid
+            act_sub = hist_feats[sel]
+            h_sub = self._compute_hists_2d(X_cols, act_sub, idx, c_vec, a_vec, b_vec, width)
+            best_split = self._find_best_split_vec(
+                h_sub[0], h_sub[1], h_sub[2],
+                act_sub, full_valid_mask[sel], bin_edges,
+                c_total, a_sum, b_sum, max_edges, self.nan_bin,
+                is_boost, best_pair,
+            )
 
         if best_split is None:
-            return {"leaf": node_val}
+            return nid
 
-        f, thr, b_idx, default_left = best_split
-        bcol_best = X_bins[idx, f]
-        left_m = (bcol_best <= b_idx) | ((bcol_best == nan_bin) & default_left)
+        f, thr, b_idx, default_left, c_l, c_r, a_l, a_r, b_l, b_r = best_split
+        bcol_best = X_cols[f][idx]
+        b_u8 = np.uint8(b_idx)
+        left_m = (bcol_best <= b_u8) | (bcol_best == nan_b_u8) if default_left else (bcol_best <= b_u8)
         l_idx = idx[left_m]
         r_idx = idx[~left_m]
-        if len(l_idx) < min_leaf or len(r_idx) < min_leaf:
-            return {"leaf": node_val}
+        if len(l_idx) == 0 or len(r_idx) == 0:
+            return nid
+
+        if c_vec is None:
+            c_l, c_r = len(l_idx), len(r_idx)
+        if c_l < min_leaf or c_r < min_leaf:
+            return nid
+
+        if is_boost:
+            b_l = max(0.0, b_l)
+            b_r = max(0.0, b_r)
+        else:
+            a_l = max(0.0, a_l)
+            a_r = max(0.0, a_r)
+            b_l = max(0.0, b_l)
+            b_r = max(0.0, b_r)
 
         l_hists = r_hists = None
-        if is_boost and feat_subset is not None:
-            can_l = (depth + 1 < self.max_depth) and (len(l_idx) >= min_leaf * 2)
-            can_r = (depth + 1 < self.max_depth) and (len(r_idx) >= min_leaf * 2)
+        if use_sub:
+            can_l = (depth + 1 < self.max_depth) and (c_l >= min_leaf * 2)
+            can_r = (depth + 1 < self.max_depth) and (c_r >= min_leaf * 2)
             if can_l or can_r:
                 if len(l_idx) <= len(r_idx):
-                    small_h = self._compute_boost_hists(X_bins, bin_edges, feat_subset, l_idx, grad, hess)
+                    small_h = self._compute_hists_2d(X_cols, hist_feats, l_idx, c_vec, a_vec, b_vec, width)
                     if can_l:
                         l_hists = small_h
                     if can_r:
-                        r_hists = self._subtract_boost_hists(node_hists, small_h)
+                        r_hists = self._subtract_hists_2d(node_hists, small_h, is_boost)
                 else:
-                    small_h = self._compute_boost_hists(X_bins, bin_edges, feat_subset, r_idx, grad, hess)
+                    small_h = self._compute_hists_2d(X_cols, hist_feats, r_idx, c_vec, a_vec, b_vec, width)
                     if can_r:
                         r_hists = small_h
                     if can_l:
-                        l_hists = self._subtract_boost_hists(node_hists, small_h)
+                        l_hists = self._subtract_hists_2d(node_hists, small_h, is_boost)
 
-        return {
-            "feature": f,
-            "threshold": thr,
-            "bin": b_idx,
-            "default_left": default_left,
-            "value": node_val,
-            "left": self._build(X_bins, bin_edges, l_idx, y, grad, hess, w, wy, depth + 1, rng, feat_subset, l_hists),
-            "right": self._build(X_bins, bin_edges, r_idx, y, grad, hess, w, wy, depth + 1, rng, feat_subset, r_hists),
-        }
+        l_id = self._build_node(
+            X_cols, bin_edges, l_idx, depth + 1, rng,
+            is_boost, c_vec, a_vec, b_vec,
+            c_l, a_l, b_l,
+            hist_feats, feat_to_pos, full_valid_mask, max_edges, width, use_sub,
+            n_features, feat_subset, l_hists,
+            out_feat, out_bin, out_thr, out_dleft, out_left, out_right, out_val,
+        )
+        r_id = self._build_node(
+            X_cols, bin_edges, r_idx, depth + 1, rng,
+            is_boost, c_vec, a_vec, b_vec,
+            c_r, a_r, b_r,
+            hist_feats, feat_to_pos, full_valid_mask, max_edges, width, use_sub,
+            n_features, feat_subset, r_hists,
+            out_feat, out_bin, out_thr, out_dleft, out_left, out_right, out_val,
+        )
 
-    def fit_binned(self, X_bins, bin_edges, nan_bin, y, grad=None, hess=None, sample_weight=None, idx=None, rng=None, feat_subset=None):
+        out_feat[nid] = f
+        out_bin[nid] = b_idx
+        out_thr[nid] = thr
+        out_dleft[nid] = default_left
+        out_left[nid] = l_id
+        out_right[nid] = r_id
+        return nid
+
+    def fit_binned(
+        self, X_bins, bin_edges, nan_bin, y,
+        grad=None, hess=None, sample_weight=None, sample_count=None,
+        idx=None, rng=None, feat_subset=None,
+    ):
         self.nan_bin = int(nan_bin)
         if rng is None:
             rng = np.random.default_rng(self.random_state)
+        n_rows, n_features = X_bins.shape
         if idx is None:
-            idx = np.arange(X_bins.shape[0], dtype=np.int32)
-        if self.mode == "boost":
+            idx = np.arange(n_rows, dtype=np.int32)
+        else:
+            idx = np.asarray(idx, dtype=np.int32)
+
+        is_boost = self.mode == "boost"
+        if is_boost:
             if grad is None or hess is None:
                 raise ValueError("grad and hess are required for mode='boost'.")
-            w = wy = None
+            c_vec = None
+            a_vec = grad
+            b_vec = hess
         else:
-            w = np.ones(len(y), dtype=np.float64) if sample_weight is None else sample_weight
-            wy = w * y
-        self.tree = self._build(X_bins, bin_edges, idx, y, grad, hess, w, wy, 0, rng, feat_subset=feat_subset)
+            y_f = np.asarray(y, dtype=np.float64)
+            a_vec = np.ones(n_rows, dtype=np.float64) if sample_weight is None else sample_weight
+            b_vec = a_vec * y_f
+            c_vec = None if sample_count is None else sample_count
+
+        root_a = float(a_vec[idx].sum())
+        root_b = float(b_vec[idx].sum())
+        root_c = len(idx) if c_vec is None else float(c_vec[idx].sum())
+
+        cand_feats = np.asarray(feat_subset, dtype=np.int32) if feat_subset is not None else np.arange(n_features, dtype=np.int32)
+        active_list = [int(f) for f in cand_feats if len(bin_edges[int(f)]) > 0]
+        if not active_list:
+            if is_boost:
+                denom = root_b + self.reg_lambda
+                val = (-self._soft_scalar(root_a) / denom) if denom > 0.0 else 0.0
+                if val == 0.0:
+                    val = 0.0
+            else:
+                val = float(root_b / root_a) if root_a > 0.0 else 0.0
+            self.feature_ = np.array([-1], dtype=np.int32)
+            self.bin_ = np.array([0], dtype=np.uint8)
+            self.threshold_ = np.array([0.0], dtype=np.float64)
+            self.default_left_ = np.array([False], dtype=bool)
+            self.left_ = np.array([-1], dtype=np.int32)
+            self.right_ = np.array([-1], dtype=np.int32)
+            self.value_ = np.array([val], dtype=np.float64)
+            self.n_nodes_ = 1
+            return self
+
+        X_cols = tuple(X_bins[:, f] for f in range(n_features))
+        hist_feats = np.asarray(active_list, dtype=np.int32)
+        feat_to_pos = np.full(n_features, -1, dtype=np.int32)
+        feat_to_pos[hist_feats] = np.arange(len(hist_feats), dtype=np.int32)
+
+        max_edges = max(len(bin_edges[f]) for f in active_list)
+        valid_mask = np.zeros((len(active_list), max_edges), dtype=bool)
+        for i, f in enumerate(active_list):
+            valid_mask[i, :len(bin_edges[f])] = True
+
+        if is_boost:
+            use_sub = True
+        else:
+            mf = len(active_list) if self.max_features is None else max(1, int(self.max_features))
+            use_sub = len(active_list) <= mf * 3
+
+        width = self.nan_bin + 1
+        out_feat, out_bin, out_thr, out_dleft, out_left, out_right, out_val = [], [], [], [], [], [], []
+        self._build_node(
+            X_cols, bin_edges, idx, 0, rng,
+            is_boost, c_vec, a_vec, b_vec,
+            root_c, root_a, root_b,
+            hist_feats, feat_to_pos, valid_mask, max_edges, width, use_sub,
+            n_features, hist_feats if is_boost else None, None,
+            out_feat, out_bin, out_thr, out_dleft, out_left, out_right, out_val,
+        )
+
+        self.feature_ = np.asarray(out_feat, dtype=np.int32)
+        self.bin_ = np.asarray(out_bin, dtype=np.uint8)
+        self.threshold_ = np.asarray(out_thr, dtype=np.float64)
+        self.default_left_ = np.asarray(out_dleft, dtype=bool)
+        self.left_ = np.asarray(out_left, dtype=np.int32)
+        self.right_ = np.asarray(out_right, dtype=np.int32)
+        self.value_ = np.asarray(out_val, dtype=np.float64)
+        self.n_nodes_ = len(out_feat)
         return self
 
     def fit(self, X, y, grad=None, hess=None, sample_weight=None, rng=None):
@@ -339,69 +553,255 @@ class HistTree:
         w = None if sample_weight is None else np.asarray(sample_weight, dtype=np.float64)
         return self.fit_binned(X_bins, edges, nan_bin, y, grad=g, hess=h, sample_weight=w, rng=rng)
 
-    def _pred_bins_arr(self, X_bins, idx, node, out):
-        if len(idx) == 0:
-            return
-        if "leaf" in node:
-            out[idx] = node["leaf"]
-            return
-        bcol = X_bins[idx, node["feature"]]
-        go_l = (bcol <= node["bin"]) | ((bcol == self.nan_bin) & node["default_left"])
-        self._pred_bins_arr(X_bins, idx[go_l], node["left"], out)
-        self._pred_bins_arr(X_bins, idx[~go_l], node["right"], out)
+    def predict_binned(self, X_bins, out=None):
+        n = X_bins.shape[0]
+        if out is None:
+            out = np.empty(n, dtype=np.float64)
+        feat = self.feature_
+        bins = self.bin_
+        dleft = self.default_left_
+        left = self.left_
+        right = self.right_
+        val = self.value_
+        nan_b = np.uint8(self.nan_bin)
 
-    def _pred_raw_arr(self, X, idx, node, out):
-        if len(idx) == 0:
-            return
-        if "leaf" in node:
-            out[idx] = node["leaf"]
-            return
-        col = X[idx, node["feature"]]
-        nan_m = np.isnan(col)
-        go_l = (~nan_m & (col <= node["threshold"])) | (nan_m & node["default_left"])
-        self._pred_raw_arr(X, idx[go_l], node["left"], out)
-        self._pred_raw_arr(X, idx[~go_l], node["right"], out)
+        f0 = int(feat[0])
+        if f0 < 0 or n == 0:
+            if n > 0:
+                out.fill(val[0])
+            return out
 
-    def _pred_contrib_arr(self, X, idx, node, out_p, out_c):
-        if len(idx) == 0:
-            return
-        if "leaf" in node:
-            out_p[idx] = node["leaf"]
-            return
-        f = node["feature"]
-        col = X[idx, f]
-        nan_m = np.isnan(col)
-        go_l = (~nan_m & (col <= node["threshold"])) | (nan_m & node["default_left"])
-        l_idx = idx[go_l]
-        r_idx = idx[~go_l]
-        pval = node["value"]
-        if len(l_idx):
-            ln = node["left"]
-            lval = ln["leaf"] if "leaf" in ln else ln["value"]
-            out_c[l_idx, f] += lval - pval
-            self._pred_contrib_arr(X, l_idx, ln, out_p, out_c)
-        if len(r_idx):
-            rn = node["right"]
-            rval = rn["leaf"] if "leaf" in rn else rn["value"]
-            out_c[r_idx, f] += rval - pval
-            self._pred_contrib_arr(X, r_idx, rn, out_p, out_c)
+        b0 = X_bins[:, f0]
+        bt0 = bins[0]
+        go_l = (b0 <= bt0) | (b0 == nan_b) if dleft[0] else (b0 <= bt0)
+        stack = []
+        li = np.flatnonzero(go_l)
+        ri = np.flatnonzero(~go_l)
+        if len(li):
+            ln = int(left[0])
+            if int(feat[ln]) < 0:
+                out[li] = val[ln]
+            else:
+                stack.append((ln, li))
+        if len(ri):
+            rn = int(right[0])
+            if int(feat[rn]) < 0:
+                out[ri] = val[rn]
+            else:
+                stack.append((rn, ri))
 
-    def predict_binned(self, X_bins):
-        out = np.empty(X_bins.shape[0], dtype=np.float64)
-        self._pred_bins_arr(X_bins, np.arange(X_bins.shape[0], dtype=np.int32), self.tree, out)
+        while stack:
+            nid, idx = stack.pop()
+            f = int(feat[nid])
+            bc = X_bins[idx, f]
+            bt = bins[nid]
+            gl = (bc <= bt) | (bc == nan_b) if dleft[nid] else (bc <= bt)
+            li = idx[gl]
+            ri = idx[~gl]
+            if len(li):
+                ln = int(left[nid])
+                if int(feat[ln]) < 0:
+                    out[li] = val[ln]
+                else:
+                    stack.append((ln, li))
+            if len(ri):
+                rn = int(right[nid])
+                if int(feat[rn]) < 0:
+                    out[ri] = val[rn]
+                else:
+                    stack.append((rn, ri))
         return out
 
-    def predict(self, X):
+    def predict(self, X, out=None):
         X = np.asarray(X, dtype=np.float64)
-        out = np.empty(X.shape[0], dtype=np.float64)
-        self._pred_raw_arr(X, np.arange(X.shape[0], dtype=np.int32), self.tree, out)
+        n = X.shape[0]
+        if out is None:
+            out = np.empty(n, dtype=np.float64)
+        feat = self.feature_
+        thr = self.threshold_
+        dleft = self.default_left_
+        left = self.left_
+        right = self.right_
+        val = self.value_
+
+        f0 = int(feat[0])
+        if f0 < 0 or n == 0:
+            if n > 0:
+                out.fill(val[0])
+            return out
+
+        col0 = X[:, f0]
+        nan0 = np.isnan(col0)
+        go_l = (~nan0 & (col0 <= thr[0])) | (nan0 & dleft[0]) if nan0.any() else (col0 <= thr[0])
+        stack = []
+        li = np.flatnonzero(go_l)
+        ri = np.flatnonzero(~go_l)
+        if len(li):
+            ln = int(left[0])
+            if int(feat[ln]) < 0:
+                out[li] = val[ln]
+            else:
+                stack.append((ln, li))
+        if len(ri):
+            rn = int(right[0])
+            if int(feat[rn]) < 0:
+                out[ri] = val[rn]
+            else:
+                stack.append((rn, ri))
+
+        while stack:
+            nid, idx = stack.pop()
+            f = int(feat[nid])
+            col = X[idx, f]
+            nan_m = np.isnan(col)
+            gl = (~nan_m & (col <= thr[nid])) | (nan_m & dleft[nid]) if nan_m.any() else (col <= thr[nid])
+            li = idx[gl]
+            ri = idx[~gl]
+            if len(li):
+                ln = int(left[nid])
+                if int(feat[ln]) < 0:
+                    out[li] = val[ln]
+                else:
+                    stack.append((ln, li))
+            if len(ri):
+                rn = int(right[nid])
+                if int(feat[rn]) < 0:
+                    out[ri] = val[rn]
+                else:
+                    stack.append((rn, ri))
         return out
 
-    def predict_with_contrib(self, X):
+    def predict_with_contrib(self, X, return_missing=False):
         X = np.asarray(X, dtype=np.float64)
         n_samples, n_features = X.shape
-        root_val = float(self.tree["leaf"] if "leaf" in self.tree else self.tree["value"])
         out_p = np.empty(n_samples, dtype=np.float64)
         out_c = np.zeros((n_samples, n_features), dtype=np.float64)
-        self._pred_contrib_arr(X, np.arange(n_samples, dtype=np.int32), self.tree, out_p, out_c)
-        return out_p, root_val, out_c
+        out_m = np.zeros((n_samples, n_features), dtype=np.float64) if return_missing else None
+
+        feat = self.feature_
+        thr = self.threshold_
+        dleft = self.default_left_
+        left = self.left_
+        right = self.right_
+        val = self.value_
+        root_val = float(val[0])
+
+        f0 = int(feat[0])
+        if f0 < 0 or n_samples == 0:
+            if n_samples > 0:
+                out_p.fill(root_val)
+            return (out_p, root_val, out_c, out_m) if return_missing else (out_p, root_val, out_c)
+
+        col0 = X[:, f0]
+        nan0 = np.isnan(col0)
+        has_nan0 = bool(nan0.any())
+        go_l = (~nan0 & (col0 <= thr[0])) | (nan0 & dleft[0]) if has_nan0 else (col0 <= thr[0])
+        l_idx = np.flatnonzero(go_l)
+        r_idx = np.flatnonzero(~go_l)
+        stack = []
+        if len(l_idx):
+            ln = int(left[0])
+            d = val[ln] - root_val
+            out_c[l_idx, f0] += d
+            if return_missing and has_nan0:
+                nl = l_idx[nan0[l_idx]]
+                if len(nl):
+                    out_m[nl, f0] += d
+            if int(feat[ln]) < 0:
+                out_p[l_idx] = val[ln]
+            else:
+                stack.append((ln, l_idx))
+        if len(r_idx):
+            rn = int(right[0])
+            d = val[rn] - root_val
+            out_c[r_idx, f0] += d
+            if return_missing and has_nan0:
+                nr = r_idx[nan0[r_idx]]
+                if len(nr):
+                    out_m[nr, f0] += d
+            if int(feat[rn]) < 0:
+                out_p[r_idx] = val[rn]
+            else:
+                stack.append((rn, r_idx))
+
+        while stack:
+            nid, idx = stack.pop()
+            f = int(feat[nid])
+            col = X[idx, f]
+            nan_m = np.isnan(col)
+            has_nan = bool(nan_m.any())
+            gl = (~nan_m & (col <= thr[nid])) | (nan_m & dleft[nid]) if has_nan else (col <= thr[nid])
+            li = idx[gl]
+            ri = idx[~gl]
+            pv = val[nid]
+            if len(li):
+                ln = int(left[nid])
+                d = val[ln] - pv
+                out_c[li, f] += d
+                if return_missing and has_nan:
+                    nl = li[nan_m[gl]]
+                    if len(nl):
+                        out_m[nl, f] += d
+                if int(feat[ln]) < 0:
+                    out_p[li] = val[ln]
+                else:
+                    stack.append((ln, li))
+            if len(ri):
+                rn = int(right[nid])
+                d = val[rn] - pv
+                out_c[ri, f] += d
+                if return_missing and has_nan:
+                    nr = ri[nan_m[~gl]]
+                    if len(nr):
+                        out_m[nr, f] += d
+                if int(feat[rn]) < 0:
+                    out_p[ri] = val[rn]
+                else:
+                    stack.append((rn, ri))
+
+        return (out_p, root_val, out_c, out_m) if return_missing else (out_p, root_val, out_c)
+
+    def to_dict(self):
+        return {
+            "max_depth": self.max_depth,
+            "min_samples_leaf": self.min_samples_leaf,
+            "reg_lambda": self.reg_lambda,
+            "reg_alpha": self.reg_alpha,
+            "gamma": self.gamma,
+            "min_child_weight": self.min_child_weight,
+            "max_features": self.max_features,
+            "max_bins": self.max_bins,
+            "mode": self.mode,
+            "nan_bin": int(self.nan_bin),
+            "feature": self.feature_,
+            "bin": self.bin_,
+            "threshold": self.threshold_,
+            "default_left": self.default_left_,
+            "left": self.left_,
+            "right": self.right_,
+            "value": self.value_,
+        }
+
+    @classmethod
+    def from_dict(cls, d):
+        obj = cls(
+            max_depth=int(d["max_depth"]),
+            min_samples_leaf=int(d["min_samples_leaf"]),
+            reg_lambda=float(d["reg_lambda"]),
+            reg_alpha=float(d["reg_alpha"]),
+            gamma=float(d["gamma"]),
+            min_child_weight=float(d["min_child_weight"]),
+            max_features=d["max_features"],
+            max_bins=int(d["max_bins"]),
+            mode=str(d["mode"]),
+        )
+        obj.nan_bin = int(d["nan_bin"])
+        obj.feature_ = np.asarray(d["feature"], dtype=np.int32)
+        obj.bin_ = np.asarray(d["bin"], dtype=np.uint8)
+        obj.threshold_ = np.asarray(d["threshold"], dtype=np.float64)
+        obj.default_left_ = np.asarray(d["default_left"], dtype=bool)
+        obj.left_ = np.asarray(d["left"], dtype=np.int32)
+        obj.right_ = np.asarray(d["right"], dtype=np.int32)
+        obj.value_ = np.asarray(d["value"], dtype=np.float64)
+        obj.n_nodes_ = int(len(obj.feature_))
+        return obj
