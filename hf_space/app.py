@@ -2,36 +2,21 @@ import os
 import gradio as gr
 from cardiopulse import CardioPulse
 
-MODEL_PATH = os.path.join(os.path.dirname(__file__), "cardiopulse_heart.pkl")
-model = CardioPulse.load(MODEL_PATH)
+_HERE = os.path.dirname(__file__)
+_NPZ = os.path.join(_HERE, "cardiopulse_heart.npz")
+_PKL = os.path.join(_HERE, "cardiopulse_heart.pkl")
+if os.path.exists(_NPZ):
+    model = CardioPulse.load(_NPZ, allow_pickle=False)
+else:
+    model = CardioPulse.load(_PKL, allow_pickle=True)
 
 SEX_MAP = {"Female": 0, "Male": 1}
-CP_MAP = {
-    "Typical Angina": 1,
-    "Atypical Angina": 2,
-    "Non-Anginal Pain": 3,
-    "Asymptomatic": 4,
-}
+CP_MAP = {"Typical Angina": 1, "Atypical Angina": 2, "Non-Anginal Pain": 3, "Asymptomatic": 4}
 YN_MAP = {"Unknown / Not Tested": None, "No": 0, "Yes": 1}
-RESTECG_MAP = {
-    "Unknown / Not Tested": None,
-    "Normal": 0,
-    "ST-T Wave Abnormality": 1,
-    "LV Hypertrophy": 2,
-}
-SLOPE_MAP = {
-    "Unknown / Not Tested": None,
-    "Upsloping": 1,
-    "Flat": 2,
-    "Downsloping": 3,
-}
+RESTECG_MAP = {"Unknown / Not Tested": None, "Normal": 0, "ST-T Wave Abnormality": 1, "LV Hypertrophy": 2}
+SLOPE_MAP = {"Unknown / Not Tested": None, "Upsloping": 1, "Flat": 2, "Downsloping": 3}
 CA_MAP = {"Unknown / Not Tested": None, "0": 0, "1": 1, "2": 2, "3": 3}
-THAL_MAP = {
-    "Unknown / Not Tested": None,
-    "Normal": 3,
-    "Fixed Defect": 6,
-    "Reversible Defect": 7,
-}
+THAL_MAP = {"Unknown / Not Tested": None, "Normal": 3, "Fixed Defect": 6, "Reversible Defect": 7}
 
 
 def _opt_num(val):
@@ -65,7 +50,8 @@ def predict_cardio(
 
     summary = (
         f"### {label} — **{res['risk_percent']:.1f}%** calibrated estimate\n"
-        f"- **Baseline cohort risk:** `{res['baseline_percent']:.1f}%` | **Threshold:** `{thr:.2f}`\n"
+        f"- **Baseline cohort risk:** `{res['baseline_percent']:.1f}%` | **Threshold:** `{thr:.2f}` | "
+        f"**Missingness routing impact:** `{res['missing_impact_pct']:+.2f}%`\n"
         f"- **Sub-engine breakdown:** Forest `{res['forest_percent']:.1f}%` (w={wf:.2f}) · "
         f"Boost `{res['boost_percent']:.1f}%` (w={wb:.2f}) · Linear `{res['linear_percent']:.1f}%` (w={wl:.2f})\n\n"
         f"> **Educational research demo only — NOT medical advice.** Trained on 920 public UCI patient records "
@@ -74,19 +60,18 @@ def predict_cardio(
 
     rows = []
     for f in res["top_factors"]:
-        val_str = "Missing (native NaN)" if f["value"] is None else f"{f['value']:.2f}"
-        sign = "+" if f["impact_pct"] >= 0 else ""
-        rows.append([f["feature"], val_str, f"{sign}{f['impact_pct']:.2f}%"])
+        val_str = "Missing (native NaN)" if f["is_missing"] else f"{f['value']:.2f}"
+        rows.append([f["feature"], val_str, f"{f['impact_pct']:+.2f}%"])
 
     return summary, rows
 
 
-with gr.Blocks(title="CardioPulse — Open-Source Pure-NumPy Tabular ML") as demo:
+with gr.Blocks(title="CardioPulse v1.1.0 — Open-Source Pure-NumPy Tabular ML") as demo:
     gr.Markdown(
-        "# CardioPulse\n"
+        "# CardioPulse v1.1.0\n"
         "Zero-dependency pure-NumPy ensemble (**Forest + Gradient Boosting + Linear + Platt Calibration**) "
-        "with **native missing-value routing** and **exact additive explanations**.\n\n"
-        "Leave optional labs blank or pick **Unknown / Not Tested** — CardioPulse handles `NaN` natively without guessing averages."
+        "with **native missing-value routing**, **safe `.npz` model loading**, and **exact additive explanations**.\n\n"
+        "Leave optional labs blank or pick **Unknown / Not Tested** — CardioPulse handles `NaN` natively and reports its routing impact."
     )
 
     with gr.Row():
