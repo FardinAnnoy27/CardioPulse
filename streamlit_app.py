@@ -28,22 +28,25 @@ def load_model():
 
 
 def opt_number(label, key, min_v, max_v, default_v, step_v, is_float=False):
-    missing = st.checkbox(f"{label}: Missing / Unknown", value=False, key=f"na_{key}")
-    if missing:
-        return None
+    is_na = bool(st.session_state.get(f"na_{key}", False))
     if is_float:
-        return float(
+        val = float(
             st.number_input(
                 label, min_value=float(min_v), max_value=float(max_v),
-                value=float(default_v), step=float(step_v), key=f"num_{key}",
+                value=float(default_v), step=float(step_v),
+                disabled=is_na, key=f"num_{key}",
             )
         )
-    return float(
-        st.number_input(
-            label, min_value=int(min_v), max_value=int(max_v),
-            value=int(default_v), step=int(step_v), key=f"num_{key}",
+    else:
+        val = float(
+            st.number_input(
+                label, min_value=int(min_v), max_value=int(max_v),
+                value=int(default_v), step=int(step_v),
+                disabled=is_na, key=f"num_{key}",
+            )
         )
-    )
+    missing = st.checkbox("Missing", value=False, key=f"na_{key}")
+    return None if missing else val
 
 
 def opt_select(label, key, options):
@@ -53,32 +56,54 @@ def opt_select(label, key, options):
 model = load_model()
 
 st.subheader("Patient Inputs (leave unknown tests as Missing)")
-c1, c2 = st.columns(2)
 
-with c1:
+st.markdown("**Numeric Measurements**")
+r1_c1, r1_c2, r1_c3 = st.columns(3)
+with r1_c1:
     age = opt_number("Age (years)", "age", 18, 100, 54, 1)
+with r1_c2:
+    trestbps = opt_number("Resting BP (mm Hg)", "trestbps", 70, 240, 130, 1)
+with r1_c3:
+    chol = opt_number("Cholesterol (mg/dl)", "chol", 80, 650, 240, 1)
+
+r2_c1, r2_c2 = st.columns(2)
+with r2_c1:
+    thalach = opt_number("Max Heart Rate (thalach)", "thalach", 50, 230, 150, 1)
+with r2_c2:
+    oldpeak = opt_number("ST Depression (oldpeak)", "oldpeak", -3.0, 8.0, 1.0, 0.1, is_float=True)
+
+st.markdown("**Clinical / Categorical Findings**")
+r3_c1, r3_c2 = st.columns(2)
+with r3_c1:
     sex = opt_select("Sex", "sex", {"Male (1)": 1.0, "Female (0)": 0.0, "Missing": None})
+with r3_c2:
     cp = opt_select(
         "Chest Pain Type (cp)", "cp",
         {"Asymptomatic (4)": 4.0, "Non-anginal pain (3)": 3.0, "Atypical angina (2)": 2.0, "Typical angina (1)": 1.0, "Missing": None},
     )
-    trestbps = opt_number("Resting BP (trestbps, mm Hg)", "trestbps", 70, 240, 130, 1)
-    chol = opt_number("Cholesterol (chol, mg/dl)", "chol", 80, 650, 240, 1)
+
+r4_c1, r4_c2 = st.columns(2)
+with r4_c1:
     fbs = opt_select("Fasting Blood Sugar > 120 (fbs)", "fbs", {"False (0)": 0.0, "True (1)": 1.0, "Missing": None})
+with r4_c2:
     restecg = opt_select(
         "Resting ECG (restecg)", "restecg",
         {"Normal (0)": 0.0, "ST-T abnormality (1)": 1.0, "LV hypertrophy (2)": 2.0, "Missing": None},
     )
 
-with c2:
-    thalach = opt_number("Max Heart Rate (thalach)", "thalach", 50, 230, 150, 1)
+r5_c1, r5_c2 = st.columns(2)
+with r5_c1:
     exang = opt_select("Exercise-Induced Angina (exang)", "exang", {"No (0)": 0.0, "Yes (1)": 1.0, "Missing": None})
-    oldpeak = opt_number("ST Depression (oldpeak)", "oldpeak", -3.0, 8.0, 1.0, 0.1, is_float=True)
+with r5_c2:
     slope = opt_select(
         "ST Slope (slope)", "slope",
         {"Upsloping (1)": 1.0, "Flat (2)": 2.0, "Downsloping (3)": 3.0, "Missing": None},
     )
+
+r6_c1, r6_c2 = st.columns(2)
+with r6_c1:
     ca = opt_select("Major Vessels (ca)", "ca", {"Missing": None, "0": 0.0, "1": 1.0, "2": 2.0, "3": 3.0})
+with r6_c2:
     thal = opt_select(
         "Thalassemia (thal)", "thal",
         {"Missing": None, "Normal (3)": 3.0, "Fixed defect (6)": 6.0, "Reversible defect (7)": 7.0},
