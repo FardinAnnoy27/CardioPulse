@@ -229,7 +229,23 @@ def predict_from_json(payload_json):
     lines.append("")
     lines.append("Top Exact Additive Factors:")
     for item in res.get("top_factors", [])[:8]:
-        if isinstance(item, (list, tuple)):
+        if isinstance(item, dict):
+            feat = str(item.get("feature", "?"))
+            is_miss = bool(item.get("is_missing", False))
+            raw_val = item.get("value")
+            if is_miss or raw_val is None:
+                val_str = "Missing"
+            elif isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+                val_str = f"{raw_val:g}"
+            else:
+                val_str = str(raw_val)
+            try:
+                imp_str = f"{float(item.get('impact_pct', 0.0)):+.2f}%"
+            except (TypeError, ValueError):
+                imp_str = str(item.get("impact_pct", "N/A"))
+            tag = " [missingness routing]" if is_miss else ""
+            lines.append(f"- {feat:<10} = {val_str:<8} : {imp_str:>7}{tag}")
+        elif isinstance(item, (list, tuple)):
             lines.append("- " + " — ".join(str(x) for x in item))
         else:
             lines.append("- " + str(item))
